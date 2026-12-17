@@ -18,14 +18,11 @@
  */
 package com.sevtinge.hyperceiler.libhook.rules.securitycenter;
 
-import static com.sevtinge.hyperceiler.libhook.utils.api.DeviceHelper.System.isMoreHyperOSVersion;
-
 import android.content.Context;
 import android.hardware.Sensor;
 import android.hardware.SensorManager;
 import android.provider.Settings;
 
-import com.sevtinge.hyperceiler.common.log.XposedLog;
 import com.sevtinge.hyperceiler.libhook.base.BaseHook;
 
 import org.luckypray.dexkit.query.FindMethod;
@@ -44,6 +41,7 @@ public class UnlockCarSicknessRelief extends BaseHook {
     private static final int REMIND_WHILE_DRIVING = 0;
     private static final int REMIND_ALWAYS = 1;
 
+    private boolean mUseNewCarSicknessHook;
     private Method mUnlockCarSicknessReliefMethod;
     private Method mUnlockCarSicknessRemindTimingMethod;
     private Method mGetRemindTimingMethod;
@@ -55,28 +53,7 @@ public class UnlockCarSicknessRelief extends BaseHook {
 
     @Override
     protected boolean initDexKit() {
-        if (isMoreHyperOSVersion(4f)) {
-            initDexKitOS4();
-            return true;
-        }
-
-        mUnlockCarSicknessReliefMethod = requiredMember("UnlockCarSicknessRelief", bridge ->
-            bridge.findMethod(FindMethod.create().matcher(MethodMatcher.create()
-                .usingStrings("is_support_carsick")
-                .returnType(boolean.class)
-                .paramTypes(Context.class))).singleOrNull());
-        mUnlockCarSicknessRemindTimingMethod = requiredMember("UnlockCarSicknessRemindTiming", bridge ->
-            bridge.findMethod(FindMethod.create().matcher(MethodMatcher.create()
-                .addCaller(MethodMatcher.create().declaredClass(SETTINGS_FRAGMENT).name("onCreatePreferences"))
-                .returnType(boolean.class)
-                .paramTypes(Context.class))).singleOrNull());
-        return true;
-    }
-
-    private void initDexKitOS4() {
-        // 本 fork 保留上游的 OS4 结构不变量锚点（类内含 CarSicknessUtils / reminder 设置键 +
-        // 调 SensorManager.getDefaultSensor + 加速度/陀螺仪类型号 + Z(Context)），
-        // 但把它降为 optional：失配时只打 E、跳过本规则，不把 DexKit 异常泄给同一进程里的其他规则。
+        // 新版安全服务（HyperOS 3 12.8+ 及 HyperOS 4）已迁移到 CarSicknessUtils，按结构动态探测而非硬编码系统版本
         mUnlockCarSicknessReliefMethod = optionalMember("UnlockCarSicknessReliefOS4", bridge ->
             bridge.findMethod(FindMethod.create().matcher(MethodMatcher.create()
                 .declaredClass(ClassMatcher.create().usingStrings("CarSicknessUtils", REMIND_TIME_SETTING))
@@ -84,47 +61,62 @@ public class UnlockCarSicknessRelief extends BaseHook {
                 .usingNumbers(Sensor.TYPE_LINEAR_ACCELERATION, Sensor.TYPE_GYROSCOPE)
                 .returnType(boolean.class)
                 .paramTypes(Context.class))).singleOrNull());
-        if (mUnlockCarSicknessReliefMethod == null) {
-            XposedLog.e(TAG, getPackageName(),
-                "UnlockCarSicknessRelief: OS4 支持性判定方法未匹配（CarSicknessUtils），防晕车解锁未生效");
-            return;
+
+        if (mUnlockCarSicknessReliefMethod != null) {
+            mUseNewCarSicknessHook = true;
+            Class<?> utilsClass = mUnlockCarSicknessReliefMethod.getDeclaringClass();
+            mUnlockCarSicknessRemindTimingMethod = optionalMember("UnlockCarSicknessRemindTimingOS4", bridge ->
+                bridge.findMethod(FindMethod.create().matcher(MethodMatcher.create()
+                    .declaredClass(utilsClass)
+                    .addCaller(MethodMatcher.create()
+                        .declaredClass(SETTINGS_FRAGMENT)
+                        .name("onCreatePreferences")
+                        .usingStrings("remind_time_setting"))
+                    .returnType(boolean.class)
+                    .paramTypes(Context.class))).singleOrNull());
+            mGetRemindTimingMethod = optionalMember("GetCarSicknessRemindTimingOS4", bridge ->
+                bridge.findMethod(FindMethod.create().matcher(MethodMatcher.create()
+                    .declaredClass(utilsClass)
+                    .addCaller(MethodMatcher.create()
+                        .declaredClass(SETTINGS_FRAGMENT)
+                        .name("onPreferenceChange")
+                        .usingStrings("miui.carsickness.remind_always", "miui.carsickness.remind_driving"))
+                    .addCaller(MethodMatcher.create()
+                        .declaredClass("com.miui.carsickness.service.CarSicknessService"))
+                    .opNames(List.of("const/4", "return"), OpCodeMatchType.Equals)
+                    .usingNumbers(REMIND_ALWAYS)
+                    .returnType(int.class)
+                    .paramTypes(Context.class))).singleOrNull());
+            return true;
         }
 
-        Class<?> utilsClass = mUnlockCarSicknessReliefMethod.getDeclaringClass();
-        mUnlockCarSicknessRemindTimingMethod = optionalMember("UnlockCarSicknessRemindTimingOS4", bridge ->
+        mUseNewCarSicknessHook = false;
+        mUnlockCarSicknessReliefMethod = optionalMember("UnlockCarSicknessRelief", bridge ->
             bridge.findMethod(FindMethod.create().matcher(MethodMatcher.create()
-                .declaredClass(utilsClass)
-                .addCaller(MethodMatcher.create()
-                    .declaredClass(SETTINGS_FRAGMENT)
-                    .name("onCreatePreferences")
-                    .usingStrings("remind_time_setting"))
+                .usingStrings("is_support_carsick")
                 .returnType(boolean.class)
                 .paramTypes(Context.class))).singleOrNull());
-        mGetRemindTimingMethod = optionalMember("GetCarSicknessRemindTimingOS4", bridge ->
+        if (mUnlockCarSicknessReliefMethod == null) {
+            return false;
+        }
+        mUnlockCarSicknessRemindTimingMethod = optionalMember("UnlockCarSicknessRemindTiming", bridge ->
             bridge.findMethod(FindMethod.create().matcher(MethodMatcher.create()
-                .declaredClass(utilsClass)
-                .addCaller(MethodMatcher.create()
-                    .declaredClass(SETTINGS_FRAGMENT)
-                    .name("onPreferenceChange")
-                    .usingStrings("miui.carsickness.remind_always", "miui.carsickness.remind_driving"))
-                .addCaller(MethodMatcher.create()
-                    .declaredClass("com.miui.carsickness.service.CarSicknessService"))
-                .opNames(List.of("const/4", "return"), OpCodeMatchType.Equals)
-                .usingNumbers(REMIND_ALWAYS)
-                .returnType(int.class)
+                .addCaller(MethodMatcher.create().declaredClass(SETTINGS_FRAGMENT).name("onCreatePreferences"))
+                .returnType(boolean.class)
                 .paramTypes(Context.class))).singleOrNull());
+        return true;
     }
 
     @Override
     public void init() {
-        if (!isMoreHyperOSVersion(4f)) {
-            hookMethod(mUnlockCarSicknessReliefMethod, returnConstant(true));
-            hookMethod(mUnlockCarSicknessRemindTimingMethod, returnConstant(true));
+        if (mUnlockCarSicknessReliefMethod == null) {
             return;
         }
-
-        if (mUnlockCarSicknessReliefMethod == null) {
-            // initDexKitOS4() 已经打过 E，这里不再重复
+        if (!mUseNewCarSicknessHook) {
+            hookMethod(mUnlockCarSicknessReliefMethod, returnConstant(true));
+            if (mUnlockCarSicknessRemindTimingMethod != null) {
+                hookMethod(mUnlockCarSicknessRemindTimingMethod, returnConstant(true));
+            }
             return;
         }
 
@@ -156,4 +148,3 @@ public class UnlockCarSicknessRelief extends BaseHook {
         return sensors != null && sensors.getDefaultSensor(DRIVING_SENSOR_TYPE, true) != null;
     }
 }
-

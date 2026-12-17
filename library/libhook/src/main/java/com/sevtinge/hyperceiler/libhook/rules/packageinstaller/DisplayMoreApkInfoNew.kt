@@ -25,6 +25,7 @@ import android.content.res.Configuration
 import android.content.res.Resources
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -160,6 +161,7 @@ object DisplayMoreApkInfoNew : BaseHook() {
         //            bind 方法（public void xxx(ViewHolder)）的 args[0] 传入，走下面 candidateMethods 分支。
         // pick the first view method that is not excluded
         val reallyViewMethod: Method? = viewMethod.firstOrNull { it != viewExcludeMethod1 && it != viewExcludeMethod2 }
+            ?.takeIf { viewHolderField != null }
 
         // 不能再按 viewHolderField 是否为 null 决定 reallyViewMethod：viewHolderField 在两版里
         // 都声明在 AppInfoViewObject 的**子类**里（OS3 是 listcomponets/d#q、listcomponets/r#p，
@@ -237,14 +239,21 @@ object DisplayMoreApkInfoNew : BaseHook() {
             val modRes = getModuleRes(mContext) as Resources
 
             val layout = mAppSizeTv.parent as? LinearLayout ?: return@createAfterHook
-            layout.removeAllViews()
-            val mContainerView = layout.parent as? ViewGroup ?: return@createAfterHook
+            val mContainerView = (BaseHook.getAdditionalInstanceField(holderInstance, ORIGINAL_CONTAINER) as? ViewGroup)
+                ?: (layout.parent as? ViewGroup)?.also {
+                    BaseHook.setAdditionalInstanceField(holderInstance, ORIGINAL_CONTAINER, it)
+                } ?: return@createAfterHook
 
-            val mRoundImageView = mContainerView.getChildAt(0) as? ImageView
+            val mRoundImageView = runCatching { holderInstance.callMethod("getIvAppIcon") as? ImageView }.getOrNull()
+                ?: (mContainerView.getChildAt(0) as? ImageView)
             val mAppNameView = (holderInstance.callMethod("getTvAppName") as? TextView)
                 ?: (mContainerView.getChildAt(1) as? TextView)
             if (mAppNameView == null) return@createAfterHook
 
+            // Preserve the original metadata views for subsequent binds of the same holder.
+            listOfNotNull(mRoundImageView, mAppNameView, layout).forEach { view ->
+                (view.parent as? ViewGroup)?.removeView(view)
+            }
             mContainerView.removeAllViews()
 
             val root = LinearLayout(mContext).apply {
@@ -325,11 +334,15 @@ object DisplayMoreApkInfoNew : BaseHook() {
             root.addView(mAppNameView, 1)
             root.addView(mAppPackageNameView, 2)
             root.addView(infoCard, 3)
+            layout.visibility = View.GONE
+            root.addView(layout)
 
             mContainerView.addView(root)
         }
     }
 }
+
+private const val ORIGINAL_CONTAINER = "hyperceiler.packageinstaller.original_container"
 
 private fun setTextAppearance(textView: TextView, textView2: TextView) {
     textView.textSize = 17f

@@ -19,35 +19,46 @@
 package com.sevtinge.hyperceiler.libhook.rules.packageinstaller
 
 import android.content.Context
+
 import com.sevtinge.hyperceiler.common.log.XposedLog
 import com.sevtinge.hyperceiler.libhook.base.BaseHook
-import io.github.lingqiqi5211.ezhooktool.xposed.common.HookParam
 import io.github.lingqiqi5211.ezhooktool.xposed.dsl.createHook
-import io.github.lingqiqi5211.ezhooktool.xposed.java.IMethodHook
 import java.lang.reflect.Method
 
 object DisableCloudCheck : BaseHook() {
 
     override fun useDexKit() = true
 
-    private lateinit var fetchMethods: List<Method>
-    private lateinit var cloudParamsClass: Class<*>
-    private lateinit var cloudSuccessClass: Class<*>
-
     override fun initDexKit(): Boolean {
-        method1
-        method2
-        cloudParamsClass = findClass("com.miui.packageInstaller.model.CloudParams")
-        cloudSuccessClass = findClass("com.miui.packageInstaller.model.CloudResult\$Success")
-        // 云校验请求，签名对应：
-        // public final java.lang.Object c(Context, CallingPackage, int, ApkInfo, HashMap, Continuation)
-        // OS4 把这个 Continuation 一起混淆成了 x3.d，老版本写死 "kotlin.coroutines.Continuation" 的
-        // 精确查询会返回空并让整条规则失效，所以这里把两个易变位置（CallingPackage、Continuation）
-        // 用 null 通配，只锁定 Context / int / ApkInfo / HashMap 四个稳定位置；再用请求参数里的
-        // 三个字面量做锚（与 DisableAppInfoUpload 里同一条 API 的写法一致）避免误命中。
-        // 找不到就让 initDexKit 抛错，由框架打 E 级日志（"Skip hook because initDexKit failed"），不静默跳过。
-        fetchMethods = requiredMemberList("Fetch") { bridge ->
-            bridge.findMethod {
+        // 改动日志 (2026.12.06)：
+        // 旧锚点逐条离线复算（packageinstaller 5.5.9.0.0-20261119 dump）：
+        //   1) NoNetworkInstallBtn（usingStrings("install_btn") + usingNumbers(16)）1 命中，
+        //      但命中的是安装准备页的 UI 刷新方法 w5.d0.y2(Lt5/s;)V，不是无网络安装按钮；
+        //   2) NormalInstallBtn 的特征串 "getString(if (shouldUseU…e R.string.start_install)"
+        //      是反编译源码被折叠后的显示文本（含省略号），全包 0 命中，.single() 抛
+        //      NoResultException，整个 initDexKit() 失败，连云控取数拦截也一起被跳过
+        //      （日志：No result found for query）；自 6fc71905d 引入起这段就从未生效；
+        //   3) DisableCloudCheck_Fetch 旧 paramTypes 用空串占位第 2 参、并要求第 6 参是
+        //      kotlin.coroutines.Continuation；本 ROM 的 R8 把续体重命名成 La8/f;，0 命中。
+        // 本版取数实现拆成 e.c（5 参包装，new 空 HashMap 后转发）+ e.d（6 参真正取数），
+        // 新锚点改为结构不变量：6 参 + 返回 Object + 方法体构造 CloudResult$Success(CloudParams)，
+        // 在本 ROM dump 上恰好 1 命中（e.d）。二次确认弹窗那段 UI 补充同时删除。
+        // 复算细节见 .tmp/dexlab/pi-DisableCloudCheck.md。
+        fetchMethods
+        return true
+    }
+
+    /**
+     * 云控取数（suspend）方法。
+     * 本 ROM 签名：com.miui.packageInstaller.e.d(Context, CallingPackage, int, ApkInfo, HashMap, Continuation)Object
+     * 成功路径构造 CloudResult$Success(CloudParams)；e.c 只是它的 5 参包装，一并覆盖。
+     */
+    private val fetchMethods by lazy<List<Method>> {
+        // 本机 K90 Pro Max / OS4.0.8 的安装器是 5.5.5.0.0-20260821：先用本 fork 在该版本上
+        // 实测命中的参数类型 + 请求字面量锚点，0 命中再落到上游 5.5.9 的结构锚点（6 参 +
+        // Object 返回 + 构造 CloudResult$Success(CloudParams)）。两个 key 不同，避免旧负缓存。
+        val primary: List<Method> = optionalMemberList<Method>("DisableCloudCheck_Fetch_5.5.5") {
+            it.findMethod {
                 matcher {
                     paramCount = 6
                     paramTypes(
@@ -63,91 +74,50 @@ object DisableCloudCheck : BaseHook() {
                 }
             }
         }
-        return true
-    }
-
-    // OS4 安装器的底部按钮换了实现（install_btn + 16 已经匹配不到），
-    // 而 method2 的匹配串是从反编译结果里抄出来的源码片段
-    // （"getString(if (shouldUseU…e R.string.start_install)"，带省略号），
-    // dex 里根本不存在这种字符串，因此它**在任何版本上都不可能命中**——
-    // 这条「网络异常页按钮联动」其实一直是死代码。
-    // 该按钮联动的目的（网络异常页也能直接安装）现在由 hookNetworkErrorRiskTip 的
-    // a2 -> e2 替换覆盖，所以这里不再按失败处理：保持 optional，只在 init() 里打 W 说明。
-    private val method1 by lazy<Method?> {
-        optionalMember("NoNetworkInstallBtn") {
-            it.findMethod {
-                matcher {
-                    usingStrings("install_btn")
-                    usingNumbers(16)
+        if (primary.isNotEmpty()) {
+            primary
+        } else {
+            // key 加 5.5.9 版本后缀：旧 matcher 在 lists 缓存组里给 "DisableCloudCheck#DisableCloudCheck_Fetch"
+            // 写过空列表，沿用同名 key 会直接命中旧负缓存、绕过新查询。
+            optionalMemberList<Method>("DisableCloudCheck_Fetch_5.5.9") {
+                it.findMethod {
+                    matcher {
+                        paramCount = 6
+                        returnType = Any::class.java.name
+                        addInvoke("Lcom/miui/packageInstaller/model/CloudResult\$Success;-><init>(Lcom/miui/packageInstaller/model/CloudParams;)V")
+                    }
                 }
-            }.singleOrNull()
-        }
-    }
-
-    private val method2 by lazy<Method?> {
-        optionalMember("NormalInstallBtn") {
-            it.findMethod {
-                matcher {
-                    usingStrings("getString(if (shouldUseU…e R.string.start_install)")
-                }
-            }.singleOrNull()
+            }
         }
     }
 
     override fun init() {
-        hookInstallButtons()
         hookCloudCheck()
         hookNetworkErrorRiskTip()
     }
 
     /**
-     * 老逻辑：网络异常页的「安装」按钮直接改调普通安装按钮。
-     * <p>
-     * method2 的锚点是反编译源码片段，任何版本都命中不了（见上方注释），
-     * 所以这条联动历史上就没生效过；它的目的已由 [hookNetworkErrorRiskTip] 的 a2 -> e2 覆盖，
-     * 因此这里只打 W，不再当作错误刷 E（E 应当留给真正的功能失效）。
-     */
-    private fun hookInstallButtons() {
-        val m1 = method1
-        val m2 = method2
-        if (m1 == null || m2 == null) {
-            XposedLog.w(
-                TAG, packageName,
-                "网络异常页按钮联动未挂载（锚点为反编译片段，属历史遗留死代码）；" +
-                    "该场景已由 a2 -> e2 兜底覆盖，云校验直通生效"
-            )
-            return
-        }
-        hookMethod(m1, object : IMethodHook {
-            override fun before(param: HookParam) {
-                callMethod(param.thisObject, m2.name, param.args[0])
-                param.result = null
-            }
-        })
-    }
-
-    /**
-     * 云校验（interceptcheck）请求直接返回 `CloudResult.Success(CloudParams())`，等价于「联网检测通过」。
-     *
-     * 云校验结果为空时，安装页 FullSafeHelper 会落到「网络异常」策略，用户看到的就是
-     * 「风险提示 —— 当前网络环境不佳，无法进行联网检测…」，且该页两个分支都装不上：
-     * 增强安全模式/禁止安装名单 -> 只剩取消；否则 -> 二次确认，点「继续」也只露出
-     * 右上角「⋮ > 单次安装授权」菜单项，不会开始安装。
+     * 云控取数（suspend）方法置为「始终成功」。
      */
     private fun hookCloudCheck() {
+        if (fetchMethods.isEmpty()) {
+            XposedLog.w(TAG, getPackageName(), "cloud check fetch is absent in this ROM; skip")
+            return
+        }
+
         fetchMethods.forEach { method ->
             try {
                 method.createHook {
                     replace { param ->
                         try {
-                            val cloudParams = cloudParamsClass.getDeclaredConstructor()
-                                .apply { isAccessible = true }
-                                .newInstance()
-                            cloudSuccessClass.getDeclaredConstructor(cloudParamsClass)
-                                .apply { isAccessible = true }
-                                .newInstance(cloudParams)
+                            val cloudParamsClass = findClass("com.miui.packageInstaller.model.CloudParams")
+                            val cloudParamsInstance = cloudParamsClass.newInstance()
+
+                            val successClass = findClass("com.miui.packageInstaller.model.CloudResult\$Success")
+                            val successConstructor = successClass.getDeclaredConstructor(cloudParamsClass)
+
+                            successConstructor.newInstance(cloudParamsInstance)
                         } catch (e: Exception) {
-                            XposedLog.e(TAG, packageName, "构造 CloudResult.Success 失败，回退原方法", e)
                             BaseHook.invokeOriginalMethod(
                                 param.executable as Method,
                                 param.thisObject,
@@ -157,24 +127,25 @@ object DisableCloudCheck : BaseHook() {
                     }
                 }
             } catch (e: Exception) {
-                XposedLog.e(TAG, packageName, "hook 云校验请求 $method 失败", e)
+                XposedLog.e(TAG, getPackageName(), "hook 云校验请求 $method 失败", e)
             }
         }
     }
 
     /**
-     * 兜底：万一云校验 hook 在新版本上又失配，安装页仍会走 `t2.r#a2(q2.l)`，两条分支都装不上
-     * （见上）。这里把 `a2` 换成 `e2`：只显示一个安装按钮，点击直接安装
+     * 兜底：万一云校验 hook 在新版本上又失配，安装页仍会走 `t2.r#a2(q2.l)`，两条分支都装不上。
+     * 这里把 `a2` 换成 `e2`：只显示一个安装按钮，点击直接安装
      * （setupInstallButton(..., needDoubleCheck = false)），不再弹「网络环境不佳」。
      *
-     * 类名/方法名是 R8 混淆产物，找不到就打 E 日志，说明兜底失效。
+     * 类名/方法名是 R8 混淆产物，找不到就只打 W：5.5.9 起这段 UI 已被上游删除，
+     * 当前 ROM 上找不到属于正常情况，不能当成功能失效刷 E。
      * 注意 dex 里真实类名是小写 `Lt2/r;`：jadx 在 Windows 上把 t2/ 与 T2/ 输出进同一目录，
      * 照目录名写成 "T2.r" 会找不到类。
      */
     private fun hookNetworkErrorRiskTip() {
         val page = findClassIfExists("t2.r") ?: findClassIfExists("T2.r")
         if (page == null) {
-            XposedLog.e(TAG, packageName, "未找到安装页类 t2.r，网络风险弹窗兜底失效")
+            XposedLog.w(TAG, getPackageName(), "未找到安装页类 t2.r，网络风险弹窗兜底跳过")
             return
         }
         val declared = page.declaredMethods
@@ -185,7 +156,7 @@ object DisableCloudCheck : BaseHook() {
             }
         }
         if (networkTip == null || plainInstall == null) {
-            XposedLog.e(TAG, packageName, "${page.name} 的 a2/e2 未找到，网络风险弹窗兜底失效")
+            XposedLog.w(TAG, getPackageName(), "${page.name} 的 a2/e2 未找到，网络风险弹窗兜底跳过")
             return
         }
         try {
@@ -193,7 +164,7 @@ object DisableCloudCheck : BaseHook() {
                 replace { param -> plainInstall.invoke(param.thisObject, *param.args) }
             }
         } catch (e: Exception) {
-            XposedLog.e(TAG, packageName, "hook ${page.name}#a2 失败", e)
+            XposedLog.e(TAG, getPackageName(), "hook ${page.name}#a2 失败", e)
         }
     }
 }

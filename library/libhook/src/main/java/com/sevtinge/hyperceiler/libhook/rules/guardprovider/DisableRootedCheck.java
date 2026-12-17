@@ -21,15 +21,9 @@ package com.sevtinge.hyperceiler.libhook.rules.guardprovider;
 
 import com.sevtinge.hyperceiler.common.log.XposedLog;
 import com.sevtinge.hyperceiler.libhook.base.BaseHook;
-import com.sevtinge.hyperceiler.libhook.utils.hookapi.dexkit.IDexKit;
-import com.sevtinge.hyperceiler.libhook.utils.hookapi.dexkit.IDexKitList;
 
-import org.luckypray.dexkit.DexKitBridge;
 import org.luckypray.dexkit.query.FindMethod;
 import org.luckypray.dexkit.query.matchers.MethodMatcher;
-import org.luckypray.dexkit.result.BaseDataList;
-import org.luckypray.dexkit.result.MethodData;
-import org.luckypray.dexkit.result.base.BaseData;
 
 import java.lang.reflect.Method;
 import java.util.Collections;
@@ -50,30 +44,23 @@ import java.util.List;
  * 旧世代（3.0.x 及更早）仍是 {@code "/system/bin/"} 加一堆 boolean 检测方法的形态，
  * 该锚点保留为新锚点落空后的回退，两条路径互斥。
  * <p>
- * HyperOS 4（guardprovider 15.x）把环境检查整段重写了：
- * - 旧版「遍历 /system/bin/su 之类的 su 路径判断是否 root」的 boolean 方法已删除，
- * 现在 dex 里只剩第三方库里各自的 &lt;clinit&gt;（onetrack 统计 SDK、tmsdk、mediapipe），
- * 它们返回 void，所以旧查询（usingStrings("/system/bin/") + returnType boolean）必然 0 命中；
- * - 设备状态改由 DeviceStateReporter（g#run）汇总后上报，其中真正的环境判定只剩两条：
- * 1) oe2#C(GuardApplication)Z：查 com.topjohnwu.magisk / me.bmax.apatch / me.weishu.kernelsu
- * 是否安装（只认 0x800000 FLAG_INSTALLED 位），命中就打 "root manager found: "；
- * 2) oe2#G()Z：读 ro.boot.vbmeta.device_state / ro.boot.verifiedbootstate /
- * ro.secureboot.lockstate，返回 BL 是否上锁，最终写进 device_state 上报的 bl_locked 字段。
- * <p>
- * 两条都用各自唯一的日志/属性字符串锚定，不写死混淆类名（oe2 是 R8 方法外提类，混淆名跨版本会漂移）。
- * 本 fork 的目标系统就是 HyperOS 4，所以 OS4 的两条查询是<b>第一优先级</b>：
- * 先查新锚点，两条都没命中时才回退旧系统（HyperOS 2/3）的 /system/bin/ 查询。
+ * 改动日志 (2026.12.06)：本 ROM（guardprovider 1.8.5-20231123.1，OS4.0.8）两条锚点都真失配，
+ * 离线反汇编复算：{@code "root manager found: "} 0 命中、{@code "/system/bin/"} 0 命中；
+ * 该版本是病毒扫描引擎宿主（自有类只有 GuardApplication / GuardProvider / SecurityService /
+ * MiEngine 等 23 个），自身没有 root / 环境检查实现。包内唯一的 root 检测来自内置的 Firebase
+ * Crashlytics（{@code p1/h.z()Z}，特征串 {@code "/system/app/Superuser.apk"} + {@code "/system/xbin/su"}），
+ * 但 {@code p1/*} 只被 Crashlytics 内部类引用、{@code com.miui.guardprovider} 对它的引用为 0，
+ * 不属于本功能目标，不新增锚点。改为设计性干净跳过：initDexKit() 固定返回 true，
+ * init() 判空后打 W 说明 ROM 已移除并返回，不再出现 {@code Skip hook because initDexKit returned false}。
+ * 复算细节见 .tmp/dexlab/pi-DisableRootedCheck.md。
  */
 public class DisableRootedCheck extends BaseHook {
 
-    /** OS4：检测 Magisk / KernelSU 等 root 管理器是否已安装（3.1.4 及以后也同样适用）。 */
-    private Method mRootManagerMethod;
-
-    /** OS4：读取 ro.boot.vbmeta.device_state 判断 bootloader 是否上锁。 */
-    private Method mBootLockedMethod;
+    /** 检测 Magisk 等 root 管理器是否已安装的方法（3.1.4 及以后）。 */
+    private Method mRootManagerCheckMethod;
 
     /** 旧世代：su / test-keys 等一组返回 boolean 的检测方法。 */
-    private List<Method> mCheckRootMethods = Collections.emptyList();
+    private List<Method> mLegacyCheckMethods = Collections.emptyList();
 
     @Override
     protected boolean useDexKit() {
@@ -82,68 +69,41 @@ public class DisableRootedCheck extends BaseHook {
 
     @Override
     protected boolean initDexKit() {
-        // ① 新逻辑优先：OS4 的两个入口
-        mRootManagerMethod = optionalMember("CheckRootManagerOs4", new IDexKit() {
-            @Override
-            public BaseData dexkit(DexKitBridge bridge) throws ReflectiveOperationException {
-                MethodData methodData = bridge.findMethod(FindMethod.create()
-                        .matcher(MethodMatcher.create()
-                            .usingEqStrings("root manager found: ")
-                            .returnType(boolean.class)))
-                    .singleOrNull();
-                return methodData;
-            }
-        });
-        mBootLockedMethod = optionalMember("CheckBootLockedOs4", new IDexKit() {
-            @Override
-            public BaseData dexkit(DexKitBridge bridge) throws ReflectiveOperationException {
-                MethodData methodData = bridge.findMethod(FindMethod.create()
-                        .matcher(MethodMatcher.create()
-                            .usingEqStrings("ro.boot.vbmeta.device_state")
-                            .paramCount(0)
-                            .returnType(boolean.class)))
-                    .singleOrNull();
-                return methodData;
-            }
-        });
-        // ② 新锚点全部未命中（老系统）才回退旧逻辑
-        if (mRootManagerMethod == null && mBootLockedMethod == null) {
-            mCheckRootMethods = optionalMemberList("CheckRoot", new IDexKitList() {
-                @Override
-                public BaseDataList<?> dexkit(DexKitBridge bridge) throws ReflectiveOperationException {
-                    return bridge.findMethod(FindMethod.create()
-                        .matcher(MethodMatcher.create()
-                            .usingStrings("/system/bin/")
-                            .returnType(boolean.class)
-                        ));
-                }
-            });
+        // 用 optionalMemberList 而不是 optionalMember：0 命中只落一个空列表并静默缓存，
+        // 不会每次进程启动都走一次「Optional DexKit member failed」的异常栈。
+        List<Method> rootManagerChecks = optionalMemberList("RootManagerCheck", bridge -> bridge.findMethod(FindMethod.create()
+            .matcher(MethodMatcher.create()
+                .usingStrings("root manager found: ")
+                .returnType(boolean.class)
+            )));
+        mRootManagerCheckMethod = rootManagerChecks.size() == 1 ? rootManagerChecks.get(0) : null;
+
+        if (mRootManagerCheckMethod == null) {
+            // 旧世代回退：su 路径与 Build.TAGS 检测是独立的 boolean 方法。
+            mLegacyCheckMethods = optionalMemberList("RootCheckLegacy", bridge -> bridge.findMethod(FindMethod.create()
+                .matcher(MethodMatcher.create()
+                    .usingStrings("/system/bin/")
+                    .returnType(boolean.class)
+                )));
         }
         return true;
     }
 
     @Override
     public void init() {
-        // 新逻辑优先：OS4 的两个入口先装
-        // OS4：root 管理器官网包名检测 → 一律当作没装
-        if (mRootManagerMethod != null) {
-            XposedLog.d(TAG, getPackageName(), "Hooking OS4 root manager check: " + mRootManagerMethod);
-            hookMethod(mRootManagerMethod, returnConstant(false));
+        if (mRootManagerCheckMethod == null && mLegacyCheckMethods.isEmpty()) {
+            XposedLog.w(TAG, getPackageName(), "root check anchors are absent in this ROM; skip");
+            return;
         }
-        // OS4：BL 上锁状态 → 一律当作已上锁（未解锁），device_state 上报里不再出现异常项
-        if (mBootLockedMethod != null) {
-            XposedLog.d(TAG, getPackageName(), "Hooking OS4 boot locked check: " + mBootLockedMethod);
-            hookMethod(mBootLockedMethod, returnConstant(true));
+
+        if (mRootManagerCheckMethod != null) {
+            XposedLog.d(TAG, getPackageName(), "Hooking root manager check: " + mRootManagerCheckMethod);
+            hookMethod(mRootManagerCheckMethod, returnConstant(false));
         }
-        // 旧逻辑兜底：老系统（HyperOS 2/3）的 /system/bin/ 路径检查
-        for (Method method : mCheckRootMethods) {
+
+        for (Method method : mLegacyCheckMethods) {
             XposedLog.d(TAG, getPackageName(), "Hooking legacy root check: " + method);
             hookMethod(method, returnConstant(false));
-        }
-        // 新旧入口一个都没拿到必须报 E：说明本规则在新系统上完全失配，不允许静默跳过
-        if (mCheckRootMethods.isEmpty() && mRootManagerMethod == null && mBootLockedMethod == null) {
-            XposedLog.e(TAG, getPackageName(),
-                "DisableRootedCheck: 新旧入口均未匹配（/system/bin/ 路径检查 / root manager 包名检查 / BL 上锁检查），环境检查未生效");
         }
     }
 }
