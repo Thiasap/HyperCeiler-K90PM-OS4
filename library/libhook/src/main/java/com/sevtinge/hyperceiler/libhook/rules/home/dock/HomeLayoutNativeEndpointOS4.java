@@ -350,8 +350,12 @@ public final class HomeLayoutNativeEndpointOS4 {
                             // after the first read. A periodic provider read would land on a
                             // provider-only process the platform has already frozen, which is what
                             // turns the five-second lease into a five-second kill/restart cycle.
+                            // A missing snapshot is different: a first read that fails (the module
+                            // process can be LMK-killed at boot) must retry on the backoff ladder
+                            // instead of waiting for a preference change that may never come.
                             needProvider = notificationVersion != lastProviderNotificationVersion
-                                || lastProviderAtNanos == 0;
+                                || lastProviderAtNanos == 0
+                                || combinedPublished == null || combinedPublished.values() == null;
                         }
                         final boolean success = needProvider
                             ? refreshFromProvider()
@@ -389,16 +393,15 @@ public final class HomeLayoutNativeEndpointOS4 {
                                     refresherLock.wait();
                                 }
                             } else {
-                                // Provider/observer recovery runs on demand via authenticated requests or pref notifications.
+                                // Failure backoff or a missing push channel: retry when the delay
+                                // elapses (the previous code only retried on an external request,
+                                // which after a failed first read meant never). An authenticated
+                                // request still wakes the worker; the deadline is the same.
                                 final long retryAt = lastQueryAtNanos + (firstFailure ? 0 : period * 1_000_000L);
                                 while (!paused && refreshEpoch == epoch && notificationVersion == beforeQuery) {
-                                    if (!retryRequested) {
-                                        refresherLock.wait();
-                                    } else {
-                                        final long remaining = retryAt - System.nanoTime();
-                                        if (remaining <= 0) break;
-                                        refresherLock.wait(Math.max(1, (remaining + 999_999) / 1_000_000));
-                                    }
+                                    final long remaining = retryAt - System.nanoTime();
+                                    if (remaining <= 0) break;
+                                    refresherLock.wait(Math.max(1, (remaining + 999_999) / 1_000_000));
                                 }
                             }
                         }

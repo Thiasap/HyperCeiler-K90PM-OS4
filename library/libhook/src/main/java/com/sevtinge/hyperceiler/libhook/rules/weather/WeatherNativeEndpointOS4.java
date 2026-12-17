@@ -170,7 +170,11 @@ public final class WeatherNativeEndpointOS4 {
                 // Push only: a settings edit bumps NOTIFICATIONS. A periodic read would land on a
                 // frozen provider-only process and get the module app killed.
                 final long seen = NOTIFICATIONS.get();
-                final boolean needProvider = lastProviderAtNanos == 0 || seen != lastNotifiedVersion;
+                // A missing snapshot is the one case that must retry on the delay ladder: a first
+                // read that failed (module process LMK-killed / frozen at boot) otherwise left the
+                // endpoint empty until the next preference change.
+                final boolean needProvider = lastProviderAtNanos == 0 || seen != lastNotifiedVersion
+                    || current.published == null || current.published.values() == null;
                 final boolean refreshed = needProvider
                     ? current.refreshFromProvider()
                     : current.renewLeaseFromCache(now);
