@@ -24,11 +24,17 @@ import com.sevtinge.hyperceiler.libhook.base.BaseLoad;
 import com.sevtinge.hyperceiler.libhook.rules.guardprovider.DisableRiskAppData;
 import com.sevtinge.hyperceiler.libhook.rules.guardprovider.DisableRootedCheck;
 import com.sevtinge.hyperceiler.libhook.rules.guardprovider.DisableUploadAppListNew;
+import com.sevtinge.hyperceiler.libhook.utils.hookapi.tool.HiddenApiCompat;
 
 @HookBase(targetPackage = "com.miui.guardprovider")
 public class GuardProvider extends BaseLoad {
     @Override
     public void onPackageLoaded() {
+        // guardprovider 3.1.4 (Android 17) initialises a MethodHandles helper for
+        // CancellationSignal.createTransport when its IVirusScanServer is bound. Without a
+        // hidden API exemption that class initialiser throws ExceptionInInitializerError and
+        // kills the binder thread, so exempt this process before any of its code runs.
+        HiddenApiCompat.exemptAll("GuardProvider", "com.miui.guardprovider");
         initHook(new DisableRootedCheck(), PrefsBridge.getBoolean("guard_provider_disable_root_check"));
         initHook(new DisableUploadAppListNew(), PrefsBridge.getBoolean("disable_upload_applist"));
         // 风险应用名单在 OS4 搬到了 guardprovider，和安全中心侧 FuckRiskPkg 共用同一个开关

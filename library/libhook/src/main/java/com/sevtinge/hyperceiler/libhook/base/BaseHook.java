@@ -264,7 +264,11 @@ public abstract class BaseHook {
                 @Override
                 public void after(HookParam param) {
                     Context context = (Context) param.getArgs()[0];
-                    EzXposed.initAppContext(context, false);
+                    // Some processes (e.g. android.process.media / com.android.mtp) still have a null
+                    // application context while Application.attach is running. Force-retain the base
+                    // context passed to attach instead of throwing inside the after hook.
+                    // Note the parameter order: (context, addModuleAssetPath, force).
+                    EzXposed.initAppContext(context, false, true);
                     for (ApplicationHook hook : APPLICATION_HOOKS) {
                         hook.onApplicationAttachAfter(context);
                     }

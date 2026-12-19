@@ -317,7 +317,9 @@ public class XposedInitEntry extends XposedModule {
     private void restoreEzXposedRuntime(@NonNull HotReloadExtras extras) {
         processName = EzXposed.getProcessName();
         if (extras.appContext() != null) {
-            EzXposed.initAppContext(extras.appContext(), false, true);
+            // The restored context can be a ContextImpl whose getApplicationContext() is still null
+            // in early processes; retain the snapshotted context directly (force = true).
+            EzXposed.initAppContext(extras.appContext(), true, true);
         }
         BaseHook.restoreHotReloadRuntimeState(extras.runtimeState());
 
