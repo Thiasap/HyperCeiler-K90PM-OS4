@@ -21,7 +21,6 @@ package com.sevtinge.hyperceiler.libhook.rules.contentextension
 import com.sevtinge.hyperceiler.libhook.base.BaseHook
 import com.sevtinge.hyperceiler.libhook.utils.hookapi.LazyClass.clazzMiuiBuild
 import io.github.lingqiqi5211.ezhooktool.core.findMethod
-import io.github.lingqiqi5211.ezhooktool.core.java.Fields
 import io.github.lingqiqi5211.ezhooktool.core.loadClass
 import io.github.lingqiqi5211.ezhooktool.xposed.dsl.createHook
 
@@ -31,9 +30,11 @@ object UnlockTaplus : BaseHook() {
             .findMethod {
                 name("getFragment")
             }.createHook {
-                setStaticObjectField(
-                    clazzMiuiBuild, "IS_TABLET", false
-                )
+                after {
+                    setStaticObjectField(
+                        clazzMiuiBuild, "IS_TABLET", false
+                    )
+                }
             }
     }
 }

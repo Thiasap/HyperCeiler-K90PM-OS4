@@ -31,6 +31,7 @@ import android.widget.LinearLayout
 import android.widget.RelativeLayout
 import android.widget.TextView
 import androidx.core.graphics.toColorInt
+import com.sevtinge.hyperceiler.common.log.XposedLog
 import com.sevtinge.hyperceiler.libhook.base.BaseHook
 import com.sevtinge.hyperceiler.libhook.utils.api.DisplayUtils.dp2px
 import io.github.lingqiqi5211.ezhooktool.core.findMethod
@@ -43,45 +44,55 @@ import java.lang.reflect.Modifier
 object ShowBatteryTemperatureNew : BaseHook() {
     override fun useDexKit() = true
 
+    private var smartChargeClazz: Method? = null
+
     override fun initDexKit(): Boolean {
-        smartChargeClazz
-        return true
-    }
-    private val smartChargeClazz by lazy<Method> {
-        requiredMember("SmartChargeClazz") {
+        // 旧锚点：HyperOS 2/3、OS4.0.5 的 securitycenter 13.6.5（K90 Pro Max），
+        // 以及 Pad 的 securitycenter 13.8.0-261020.0.1.pad。ChargeProtectFragment
+        // 的温度文案方法仍是 static + 1 个 Context 参数 + 调用 Math.abs(I)I。
+        smartChargeClazz = optionalMember("SmartChargeClazzLegacy") {
             it.findMethod {
                 searchPackages("com.miui.powercenter.nightcharge")
                 matcher {
-                    // 改动日志 (2026.12.06)：
-                    // 旧查询（nightcharge 包 + 1 参 + static + addInvoke(Math.abs(I)I)）在
-                    // com.miui.securitycenter 13.6.6（HyperOS 4.0.8）上 0 命中：
-                    // 充电保护界面重写后，温度文本改由 ChargeProtectFragment#M0(Context) 直接
-                    // 生成，不再用 Math.abs 去掉负号。
-                    // M0 是 private static，方法体：registerReceiver(BATTERY_CHANGED) ->
-                    // getIntExtra("temperature") / 10 -> append("℃")，与旧锚点“1 个 Context 参数、
-                    // 返回温度文本”的语义完全一致（Hook 后结果被替换为同样的“温度+℃”）。
-                    // 全 dump 中同时满足 nightcharge 包 + static + 1 参 + 返回 java.lang.String +
-                    // 引用字符串 "℃" 的方法只有 M0 一个：旧 0 -> 新 1。
                     paramCount = 1
                     modifiers = Modifier.STATIC
-                    returnType = "java.lang.String"
-
-                    addUsingString("℃")
+                    addInvoke("Ljava/lang/Math;->abs(I)I")
                 }
-            }.single()
+            }.singleOrNull()
         }
+        // 新锚点：HyperOS 4.0.8 的 securitycenter 13.6.6 起，温度文案改由
+        // ChargeProtectFragment 内联生成，不再调用 Math.abs，改用 "℃" 字面量。
+        if (smartChargeClazz == null) {
+            smartChargeClazz = optionalMember("SmartChargeClazz") {
+                it.findMethod {
+                    searchPackages("com.miui.powercenter.nightcharge")
+                    matcher {
+                        paramCount = 1
+                        modifiers = Modifier.STATIC
+                        returnType = "java.lang.String"
+                        addUsingString("℃")
+                    }
+                }.singleOrNull()
+            }
+        }
+        return true
     }
 
     override fun init() {
-        try {
-            newBatteryTemperature()
-        } catch (_: Throwable) {
-            oldBatteryTemperature()
+        val target = smartChargeClazz
+        if (target != null) {
+            try {
+                newBatteryTemperature(target)
+                return
+            } catch (t: Throwable) {
+                XposedLog.w(TAG, getPackageName(), "new battery temperature hook failed, fallback to legacy", t)
+            }
         }
+        oldBatteryTemperature()
     }
 
-    private fun newBatteryTemperature() {
-        smartChargeClazz.createHook {
+    private fun newBatteryTemperature(method: Method) {
+        method.createHook {
             after {
                 it.result = getBatteryTemperature(it.args[0] as Context).toString() + "℃"
             }
@@ -211,4 +222,3 @@ object ShowBatteryTemperatureNew : BaseHook() {
         )!!.getIntExtra("temperature", 0) / 10
     }
 }
-
